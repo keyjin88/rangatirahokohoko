@@ -35,7 +35,7 @@ Pine Script локально не компилируется — финальн�
 ## Статус
 
 - Обвязка агентской разработки создана; CI (GitHub Actions) — линт Pine + сборка/тесты .NET.
-- Эталонная стратегия: **AV Sweep Scalp v1.13** — `pine/strategies/av-sweep-scalp.pine` (свип-стратегия; исходная настройка — золото M5, сейчас используется на BTC M15); спека — `strategies/av-sweep-scalp/spec.md`; cTrader — следующий шаг, причёсывание готового решения.
+- Эталонная стратегия: **AV Sweep Scalp v1.14** — `pine/strategies/av-sweep-scalp.pine` (свип-стратегия; один набор дефолтов — золото M5 и BTC M15); спека — `strategies/av-sweep-scalp/spec.md`; cTrader — следующий шаг, причёсывание готового решения.
 
 Для агентов: начать с [AGENTS.md](AGENTS.md). Конвенции: [docs/conventions.md](docs/conventions.md).
 
