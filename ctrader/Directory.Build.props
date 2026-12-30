@@ -1,0 +1,16 @@
+<Project>
+
+  <!-- Общие свойства всех проектов решения cTrader. -->
+  <PropertyGroup>
+    <!-- cTrader.Automate (bundler) поддерживает только net6.0 и net10.0. -->
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <!-- Не копировать .algo в ~/Documents при каждой сборке: артефакт остаётся в bin/.
+         Разовая публикация: dotnet build -p:AlgoPublish=true -->
+    <AlgoPublish>false</AlgoPublish>
+    <Version>0.1.0</Version>
+  </PropertyGroup>
+
+</Project>

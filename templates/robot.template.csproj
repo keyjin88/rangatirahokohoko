@@ -1,0 +1,18 @@
+<!-- Шаблон проекта cBot — скопировать в ctrader/src/Robots/<Имя>/<Имя>/<Имя>.csproj
+     (проект обязан лежать в одноимённой папке: она задаёт имя .algo).
+     Имя класса Robot'а = <Имя>. Общие свойства (TFM, nullable, AlgoPublish)
+     наследуются из ctrader/Directory.Build.props. -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <PackageReference Include="cTrader.Automate" />
+  </ItemGroup>
+
+  <!-- Подключать, если используются общие расчёты: -->
+  <!--
+  <ItemGroup>
+    <ProjectReference Include="..\..\Rangatira.Shared\Rangatira.Shared.csproj" />
+  </ItemGroup>
+  -->
+
+</Project>

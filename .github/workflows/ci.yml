@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  pine-lint:
+    name: Pine lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Эвристический линт Pine-файлов
+        run: python3 tools/check_pine.py --all
+
+  dotnet:
+    name: Build & test (cTrader)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - name: Сборка решения (.algo в bin/)
+        run: dotnet build ctrader/cTrader.sln
+      - name: Тесты
+        run: dotnet test ctrader/cTrader.sln --no-build

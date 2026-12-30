@@ -1,0 +1,52 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════
+// <Название стратегии>  (шаблон — скопировать в pine/strategies/<slug>.pine)
+// Идея: <1–2 предложения>
+// Version: 0.1.0
+// Changelog:
+//   0.1.0 — черновик
+// Спека: strategies/<slug>/spec.md. Правила: docs/pine-guide.md
+// Примечание: логика ниже — синтаксический пример (EMA cross); заменить
+// на правила из spec.md, сохранив структуру и группы инпутов.
+// ═══════════════════════════════════════════════════════════════════════
+strategy("<Название>",
+     shorttitle              = "<NT>",
+     overlay                 = true,
+     initial_capital         = 10000,
+     currency                = currency.USD,
+     commission_type         = commission.percent,
+     commission_value        = 0.05,
+     slippage                = 2,
+     calc_on_every_tick      = false,
+     process_orders_on_close = false)
+
+// ── Риск ────────────────────────────────────────────────────────────────
+riskPercent = input.float(1.0, "Риск на сделку, %", minval = 0.1, maxval = 5.0, step = 0.1, group = "Риск")
+atrMult     = input.float(2.0, "SL: ATR ×",         minval = 0.5, maxval = 10.0, step = 0.1, group = "Риск")
+rrRatio     = input.float(2.0, "RR (TP = SL × RR)", minval = 0.5, maxval = 10.0, step = 0.1, group = "Риск")
+
+// ── Вход ────────────────────────────────────────────────────────────────
+fastLen = input.int(12, "Быстрая EMA",   minval = 1, group = "Вход")
+slowLen = input.int(26, "Медленная EMA", minval = 1, group = "Вход")
+
+emaFast = ta.ema(close, fastLen)
+emaSlow = ta.ema(close, slowLen)
+atr     = ta.atr(14)
+
+longCondition  = ta.crossover(emaFast, emaSlow)
+shortCondition = ta.crossunder(emaFast, emaSlow)
+
+// ── Исполнение ──────────────────────────────────────────────────────────
+// Сайтзинг от риска: объём = риск-деньги / дистанция стопа.
+// Для инструментов с syminfo.pointvalue != 1 — учесть pointvalue в знаменателе.
+stopDist  = atr * atrMult
+riskMoney = strategy.equity * riskPercent / 100
+qty       = stopDist > 0 ? riskMoney / stopDist : na
+
+if longCondition and strategy.position_size == 0
+    strategy.entry("Long", strategy.long, qty = qty)
+    strategy.exit("Long exit", "Long", stop = close - stopDist, limit = close + stopDist * rrRatio)
+
+if shortCondition and strategy.position_size == 0
+    strategy.entry("Short", strategy.short, qty = qty)
+    strategy.exit("Short exit", "Short", stop = close + stopDist, limit = close - stopDist * rrRatio)

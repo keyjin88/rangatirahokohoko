@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Библиотека без алго-типов: cTrader не должен строить из неё .algo.
+       AlgoBuild=false обязателен, иначе сборка падает ("Assembly must contain algo type"). -->
+  <PropertyGroup>
+    <AlgoBuild>false</AlgoBuild>
+    <AlgoPublish>false</AlgoPublish>
+  </PropertyGroup>
+
+</Project>

@@ -1,0 +1,16 @@
+<Project>
+
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Официальный SDK Spotware: сборка cBots вне cTrader (dotnet build → .algo). -->
+    <PackageVersion Include="cTrader.Automate" Version="1.0.21" />
+    <!-- Тестовый стек. Новые зависимости — только после обсуждения (AGENTS.md). -->
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <PackageVersion Include="xunit" Version="2.9.2" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+
+</Project>

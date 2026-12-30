@@ -1,0 +1,10 @@
+* text=auto
+*.pine text eol=lf
+*.cs text eol=lf
+*.csproj text eol=lf
+*.props text eol=lf
+*.sln text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.py text eol=lf
+*.algo binary

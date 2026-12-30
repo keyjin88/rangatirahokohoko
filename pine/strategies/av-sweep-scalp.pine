@@ -1,0 +1,501 @@
+//@version=6
+
+// AV Sweep Scalp — свип-стратегия: сбор стопов за свинг-уровнем с быстрым возвратом.
+// Работает на любом символе и таймфрейме: логика нормирована через ATR и шаг цены.
+// Исходная настройка — золото M5, сейчас используется и на BTC M15.
+// Свинг подтверждается пивотом и дальше не перерисовывается.
+// Прокол и закрытие обратно могут быть на разных свечах: на возврат есть короткое окно.
+// Заявка исполняется на открытии следующей свечи: алерт приходит после закрытия,
+// а стоп и тейк к этому моменту уже стоят.
+// Проскальзывание тестера задаётся в strategy() константой и считается в тиках:
+// 25 тиков при шаге цены 0.01 — это 0.25 на сделку и около 0.50 на круг
+// (один спред плюс запас). Для инструмента с другим шагом цены проверьте
+// значение в Properties стратегии.
+//
+// Version: 1.13
+// Changelog:
+//   1.13 — удалены блок сравнения фидов и код отображения сессий (рамки, OR,
+//     таблица сессий): на торговлю не влияли; фильтр входа по сессии Лондона сохранён
+//   1.12 — блок фидов переработан: символы и пороги — инпуты; таблица и подсветка
+//     фона вместо plot/hlines (на overlay-стратегии они рисуются на ценовом графике
+//     и ломают масштаб); защита от na и нулевого фида; алерт по фронту расхождения
+//   1.11 — универсальные формулировки: любой символ и ТФ (золото M5, BTC M15); логика не менялась
+//   1.10 — исходная версия
+strategy('AV Sweep Scalp v1.13', overlay = true, pyramiding = 0, calc_on_every_tick = false, process_orders_on_close = false, slippage = 25, default_qty_type = strategy.fixed, default_qty_value = 1, initial_capital = 100000, currency = currency.USD, max_lines_count = 500, max_labels_count = 500, max_boxes_count = 500)
+
+PIVOT_LEFT = 2
+PIVOT_RIGHT = 2
+// Сравнение EMA закрытого бара M15 с её значением три бара назад: индексы [1] и [4].
+M15_EMA_AGO = 4
+
+// =====================
+// Входы
+// =====================
+GRP_SWEEP = 'Свип'
+minSweepAtr = input.float(0.08, 'Мин. прокол, ATR', minval = 0.0, step = 0.05, group = GRP_SWEEP, tooltip = 'Насколько хвост должен зайти за свинг. Мельче — шум около уровня.')
+maxSweepAtr = input.float(2.0, 'Макс. прокол, ATR', minval = 0.1, step = 0.1, group = GRP_SWEEP, tooltip = 'Более глубокий прокол считается обвалом, а не сбором стопов.')
+reclaimBars = input.int(4, 'Баров на возврат', minval = 1, maxval = 8, group = GRP_SWEEP, tooltip = 'Сколько свечей рабочего ТФ есть, чтобы закрыться обратно за свинг: на M5 четыре бара — это 20 минут, на M15 — час. Раньше возврат должен был случиться на той же свече, что и прокол.')
+maxBarAtr = input.float(2.5, 'Макс. диапазон свечи входа, ATR', minval = 0.2, step = 0.1, group = GRP_SWEEP, tooltip = 'Ограничивает свечу, на которой цена закрылась обратно. Хвост самого прокола ограничен отдельно.')
+closeShare = input.float(0.50, 'Доля закрытия', minval = 0.5, maxval = 0.95, step = 0.05, group = GRP_SWEEP, tooltip = 'Лонг закрывается в верхней половине свечи, шорт — в нижней. Цвет свечи не важен: важен возврат за уровень.')
+atrLength = input.int(14, 'Период ATR', minval = 1, group = GRP_SWEEP)
+
+GRP_BIAS = 'Направление'
+m15Tf = input.timeframe('15', 'Старший таймфрейм', group = GRP_BIAS)
+m15EmaLen = input.int(50, 'EMA старшего ТФ', minval = 1, group = GRP_BIAS, tooltip = 'Берётся уже закрытый бар, чтобы фильтр не перерисовывался.')
+useM15Slope = input.bool(false, 'Наклон EMA старшего ТФ', group = GRP_BIAS, tooltip = 'Кроме цены по сторону EMA требует, чтобы средняя росла или падала. В боковике средняя часто плоская, поэтому по умолчанию выключено.')
+useVwap = input.bool(false, 'Только по сторону VWAP', group = GRP_BIAS, tooltip = 'Лонг только выше VWAP Лондона, шорт только ниже. Выключено: свип часто случается ещё по ту сторону линии.')
+
+pauseTrading = input.bool(false, 'Пауза', group = GRP_BIAS, tooltip = 'Ручной запрет входа на время новостей: CPI, NFP, FOMC и речи ФРС.')
+useSessionFilter = input.bool(true, 'Только Лондон и пересечение с Нью-Йорком', group = GRP_BIAS, tooltip = 'Сигнал и сделка только в этом окне. Азия и чистый Нью-Йорк после закрытия Лондона не торгуются.')
+liqSession = input.session('0800-1700', 'Окно входа, Лондон', group = GRP_BIAS, tooltip = '08:00–17:00 по Лондону: утро Лондона и пересечение с Нью-Йорком (на золоте с 08:20 NY открывается COMEX). Пояс Лондона, перевод часов учтён. Для круглосуточных рынков фильтр выключается или ставится своё окно.')
+vwapAnchor = input.session('0700-0705', 'Якорь VWAP', group = GRP_BIAS, tooltip = 'Линия начинается на баре открытия Лондона и копится до следующего якоря. На вход это не влияет.')
+
+GRP_RISK = 'Риск'
+qtyContracts = input.float(1.0, 'Объём', minval = 0.01, step = 0.01, group = GRP_RISK)
+stopBufferAtr = input.float(1.0, 'Запас за хвостом, ATR', minval = 0.0, step = 0.1, group = GRP_RISK, tooltip = 'Стоп ставится за крайним хвостом свипа плюс этот запас. Цена часто прокалывает хвост ещё примерно на один ATR и возвращается.')
+minStopAtr = input.float(1.5, 'Мин. дистанция стопа, ATR', minval = 0.0, step = 0.1, group = GRP_RISK, tooltip = 'Если хвост близко к цене входа, стоп отодвигается до этой дистанции, а не остаётся внутри шума.')
+maxStopAtr = input.float(5.0, 'Макс. дистанция стопа, ATR', minval = 0.1, step = 0.1, group = GRP_RISK, tooltip = 'Свип глубже этого размера пропускается: стоп уже не про внезапный выброс, а про сломанный сценарий.')
+tpR = input.float(2.0, 'Тейк, R', minval = 0.1, step = 0.1, group = GRP_RISK)
+beR = input.float(1.0, 'Безубыток после, R', minval = 0.1, step = 0.1, group = GRP_RISK, tooltip = 'Когда цена проходит эту долю риска, стоп переносится на цену входа со следующего бара.')
+reverseOnOpposite = input.bool(false, 'Переворот при встречном сигнале', group = GRP_RISK, tooltip = 'Выключено: пока сделка открыта, новые входы не берутся. Включено: полный сигнал в обратную сторону закрывает текущую позицию и открывает новую, со своим стопом и тейком.')
+showRepeats = input.bool(false, 'Повторные сигналы', group = GRP_RISK, tooltip = 'Показывает на графике новый сигнал в ту же сторону, пока сделка ещё открыта. Вторую позицию не открывает и стоп с тейком не переносит.')
+
+GRP_VIEW = 'Отображение'
+showTable = input.bool(true, 'Таблица состояния', group = GRP_VIEW)
+showLevels = input.bool(true, 'Линии стопа и тейка', group = GRP_VIEW)
+
+// =====================
+// Рынок и фильтры
+// =====================
+atr = ta.atr(atrLength)
+
+// Индекс [1] внутри request.security — прошлая, уже закрытая свеча старшего ТФ.
+m15Bias() =>
+    ema = ta.ema(close, m15EmaLen)
+    [close[1], ema[1], ema[M15_EMA_AGO]]
+
+[m15Close, m15Ema, m15EmaAgo] = request.security(syminfo.tickerid, m15Tf, m15Bias(), barmerge.gaps_off, barmerge.lookahead_off)
+m15Ready = not na(m15Close) and not na(m15Ema) and not na(m15EmaAgo)
+m15Bull = m15Ready and m15Close > m15Ema and (not useM15Slope or m15Ema > m15EmaAgo)
+m15Bear = m15Ready and m15Close < m15Ema and (not useM15Slope or m15Ema < m15EmaAgo)
+
+anchorOn = not na(time(timeframe.period, vwapAnchor, 'Europe/London'))
+newAnchor = anchorOn and not anchorOn[1]
+barVolume = nz(volume) > 0 ? volume : 1.0
+var float cumPv = 0.0
+var float cumVol = 0.0
+var bool vwapReady = false
+if newAnchor
+    cumPv := hlc3 * barVolume
+    cumVol := barVolume
+    vwapReady := true
+else if vwapReady
+    cumPv += hlc3 * barVolume
+    cumVol += barVolume
+vwap = vwapReady and cumVol > 0 ? cumPv / cumVol : na
+
+// =====================
+// Свинг живёт, пока по нему не закончится попытка свипа.
+// Закрытие за уровнем попытку не отменяет: на возврат есть несколько свечей.
+// =====================
+pivotHigh = ta.pivothigh(high, PIVOT_LEFT, PIVOT_RIGHT)
+pivotLow = ta.pivotlow(low, PIVOT_LEFT, PIVOT_RIGHT)
+var float swingHigh = na
+var float swingLow = na
+var float latchLow = na
+var float latchLowExt = na
+var int latchLowBar = na
+var float latchHigh = na
+var float latchHighExt = na
+var int latchHighBar = na
+if not na(pivotHigh)
+    swingHigh := pivotHigh
+if not na(pivotLow)
+    swingLow := pivotLow
+
+buffer = math.max(stopBufferAtr * atr, syminfo.mintick * 2)
+barRange = high - low
+closePos = barRange > 0 ? (close - low) / barRange : na
+longCandle = not na(closePos) and not na(atr) and closePos >= closeShare and barRange <= maxBarAtr * atr
+shortCandle = not na(closePos) and not na(atr) and closePos <= 1.0 - closeShare and barRange <= maxBarAtr * atr
+
+shallowLong = false
+shallowShort = false
+tooDeepLong = false
+tooDeepShort = false
+expiredLong = false
+expiredShort = false
+longCandidate = false
+shortCandidate = false
+cancelLow = false
+cancelHigh = false
+
+// Новый прокол. Мелкий шум уровень не занимает. Слишком глубокий снимает его сразу.
+// При выключенных переключателях свип вооружается только без позиции.
+// Переворот добавляет обратную сторону, повторные сигналы — ту же.
+heldSide = strategy.position_size > 0 ? 1 : strategy.position_size < 0 ? -1 : 0
+canArmLong = not pauseTrading and (heldSide == 0 or (reverseOnOpposite and heldSide == -1) or (showRepeats and heldSide == 1))
+canArmShort = not pauseTrading and (heldSide == 0 or (reverseOnOpposite and heldSide == 1) or (showRepeats and heldSide == -1))
+if na(latchLow) and not na(swingLow) and not na(atr) and low < swingLow
+    depthLow = swingLow - low
+    if depthLow > maxSweepAtr * atr
+        tooDeepLong := true
+        swingLow := na
+    else if depthLow >= minSweepAtr * atr and canArmLong
+        latchLow := swingLow
+        latchLowExt := low
+        latchLowBar := bar_index
+    else if depthLow < minSweepAtr * atr
+        shallowLong := true
+
+if na(latchHigh) and not na(swingHigh) and not na(atr) and high > swingHigh
+    depthHigh = high - swingHigh
+    if depthHigh > maxSweepAtr * atr
+        tooDeepShort := true
+        swingHigh := na
+    else if depthHigh >= minSweepAtr * atr and canArmShort
+        latchHigh := swingHigh
+        latchHighExt := high
+        latchHighBar := bar_index
+    else if depthHigh < minSweepAtr * atr
+        shallowShort := true
+
+if not na(latchLow)
+    latchLowExt := math.min(latchLowExt, low)
+    depthNow = latchLow - latchLowExt
+    age = bar_index - latchLowBar
+    if not na(atr) and depthNow > maxSweepAtr * atr
+        tooDeepLong := true
+        cancelLow := true
+    else if age >= reclaimBars
+        expiredLong := true
+        cancelLow := true
+    else if close > latchLow
+        longCandidate := true
+
+if not na(latchHigh)
+    latchHighExt := math.max(latchHighExt, high)
+    depthNow = latchHighExt - latchHigh
+    age = bar_index - latchHighBar
+    if not na(atr) and depthNow > maxSweepAtr * atr
+        tooDeepShort := true
+        cancelHigh := true
+    else if age >= reclaimBars
+        expiredShort := true
+        cancelHigh := true
+    else if close < latchHigh
+        shortCandidate := true
+
+// Дальше от цены: запас за хвостом или минимальная дистанция, что больше.
+longFloor = not na(atr) ? close - minStopAtr * atr : na
+shortFloor = not na(atr) ? close + minStopAtr * atr : na
+longStop = not na(latchLowExt) and not na(longFloor) ? math.min(latchLowExt - buffer, longFloor) : na
+shortStop = not na(latchHighExt) and not na(shortFloor) ? math.max(latchHighExt + buffer, shortFloor) : na
+longRisk = not na(longStop) ? close - longStop : na
+shortRisk = not na(shortStop) ? shortStop - close : na
+riskOkLong = not na(longRisk) and not na(atr) and longRisk <= maxStopAtr * atr
+riskOkShort = not na(shortRisk) and not na(atr) and shortRisk <= maxStopAtr * atr
+
+vwapOkLong = not useVwap or (not na(vwap) and close > vwap)
+vwapOkShort = not useVwap or (not na(vwap) and close < vwap)
+flat = heldSide == 0
+// Окно задано в поясе Лондона: переходы на летнее/зимнее время учитываются сами.
+inLiq = not na(time(timeframe.period, liqSession, 'Europe/London'))
+sessionOk = not useSessionFilter or inLiq
+canEnter = not pauseTrading and sessionOk and barstate.isconfirmed and not na(atr) and (not useVwap or not na(vwap))
+longSetup = longCandidate and longCandle and m15Bull and vwapOkLong and riskOkLong
+shortSetup = shortCandidate and shortCandle and m15Bear and vwapOkShort and riskOkShort
+longSignal = canEnter and (heldSide == 0 or (reverseOnOpposite and heldSide == -1)) and longSetup and not shortSetup
+shortSignal = canEnter and (heldSide == 0 or (reverseOnOpposite and heldSide == 1)) and shortSetup and not longSetup
+longRepeat = showRepeats and canEnter and heldSide == 1 and longSetup and not shortSetup
+shortRepeat = showRepeats and canEnter and heldSide == -1 and shortSetup and not longSetup
+longWaiting = not na(latchLow) and not longCandidate and not cancelLow
+shortWaiting = not na(latchHigh) and not shortCandidate and not cancelHigh
+levelLow = not na(latchLow) ? latchLow : swingLow
+levelHigh = not na(latchHigh) ? latchHigh : swingHigh
+armLow = not na(latchLow) and not cancelLow and not longSignal and not longRepeat
+armHigh = not na(latchHigh) and not cancelHigh and not shortSignal and not shortRepeat
+armLowPrice = latchLow
+armHighPrice = latchHigh
+armLowBar = latchLowBar
+armHighBar = latchHighBar
+
+// Вход или конец окна снимают попытку. Новый пивот, пришедший пока ждали возврат, остаётся.
+if cancelLow or longSignal or longRepeat
+    if swingLow == latchLow
+        swingLow := na
+    latchLow := na
+    latchLowExt := na
+    latchLowBar := na
+if cancelHigh or shortSignal or shortRepeat
+    if swingHigh == latchHigh
+        swingHigh := na
+    latchHigh := na
+    latchHighExt := na
+    latchHighBar := na
+
+// =====================
+// Стоп за хвостом, тейк в R, безубыток после прохождения 1R
+// =====================
+var float activeStop = na
+var float activeLimit = na
+var float activeOneR = na
+var bool beDone = false
+var bool levelsAligned = false
+var int savedSide = 0
+var bool reversePending = false
+
+if longSignal
+    activeStop := longStop
+    activeLimit := close + longRisk * tpR
+    activeOneR := close + longRisk * beR
+    beDone := false
+    levelsAligned := false
+    reversePending := heldSide == -1
+    savedSide := 1
+    strategy.entry('Long', strategy.long, qty = qtyContracts, comment = reversePending ? 'Переворот' : 'Покупка', alert_message = reversePending ? 'Свип: переворот в покупку {{ticker}} {{interval}}' : 'Свип: покупка {{ticker}} {{interval}}')
+    strategy.exit('Long Exit', from_entry = 'Long', stop = activeStop, limit = activeLimit, comment = ' ', alert_message = 'Свип: выход из покупки {{ticker}}')
+
+if shortSignal
+    activeStop := shortStop
+    activeLimit := close - shortRisk * tpR
+    activeOneR := close - shortRisk * beR
+    beDone := false
+    levelsAligned := false
+    reversePending := heldSide == 1
+    savedSide := -1
+    strategy.entry('Short', strategy.short, qty = qtyContracts, comment = reversePending ? 'Переворот' : 'Продажа', alert_message = reversePending ? 'Свип: переворот в продажу {{ticker}} {{interval}}' : 'Свип: продажа {{ticker}} {{interval}}')
+    strategy.exit('Short Exit', from_entry = 'Short', stop = activeStop, limit = activeLimit, comment = ' ', alert_message = 'Свип: выход из продажи {{ticker}}')
+
+inLong = strategy.position_size > 0
+inShort = strategy.position_size < 0
+
+// После фактического входа тейк пересчитывается от цены исполнения, а не от закрытия сигнала.
+if inLong and savedSide == 1
+    if not levelsAligned
+        entryPx = strategy.position_avg_price
+        risk = entryPx - activeStop
+        if risk > 0
+            activeLimit := entryPx + risk * tpR
+            activeOneR := entryPx + risk * beR
+        levelsAligned := true
+    longThroughStop = low <= activeStop
+    if not beDone and not longThroughStop and high >= activeOneR
+        beDone := true
+        activeStop := strategy.position_avg_price
+    strategy.exit('Long Exit', from_entry = 'Long', stop = activeStop, limit = activeLimit, comment = ' ')
+
+if inShort and savedSide == -1
+    if not levelsAligned
+        entryPx = strategy.position_avg_price
+        risk = activeStop - entryPx
+        if risk > 0
+            activeLimit := entryPx - risk * tpR
+            activeOneR := entryPx - risk * beR
+        levelsAligned := true
+    shortThroughStop = high >= activeStop
+    if not beDone and not shortThroughStop and low <= activeOneR
+        beDone := true
+        activeStop := strategy.position_avg_price
+    strategy.exit('Short Exit', from_entry = 'Short', stop = activeStop, limit = activeLimit, comment = ' ')
+
+beAlert = beDone and not beDone[1]
+tradeClosed = strategy.closedtrades > nz(strategy.closedtrades[1], 0)
+if tradeClosed and savedSide != 0 and not na(activeLimit) and not na(activeStop)
+    exitPx = strategy.closedtrades.exit_price(strategy.closedtrades - 1)
+    closerToLimit = math.abs(exitPx - activeLimit) < math.abs(exitPx - activeStop)
+    outcome = reversePending ? 'переворот' : closerToLimit ? 'тейк' : beDone[1] ? 'безубыток' : 'стоп'
+    sideText = savedSide == 1 ? 'покупка' : 'продажа'
+    alert('Свип ' + outcome + ', ' + sideText + ' ' + syminfo.ticker, alert.freq_once_per_bar_close)
+    if reversePending
+        reversePending := false
+if beAlert
+    alert('Свип: стоп перенесён в безубыток ' + syminfo.ticker, alert.freq_once_per_bar_close)
+
+// =====================
+// На графике только живой свинг и короткие отрезки стопа и тейка.
+// Старые ступени свингов и отдельные стрелки не рисуются: вход уже отмечен заявкой.
+// =====================
+MAX_TRADES = 20
+var stopLines = array.new_line()
+var takeLines = array.new_line()
+var line activeStopLine = na
+var line activeTakeLine = na
+var label stopTag = na
+var label takeTag = na
+var line armedLowLine = na
+var line armedHighLine = na
+
+if armLow
+    if na(armedLowLine)
+        armedLowLine := line.new(armLowBar, armLowPrice, bar_index, armLowPrice, color = color.new(color.teal, 35), style = line.style_dotted, width = 1)
+    else
+        line.set_xy1(armedLowLine, armLowBar, armLowPrice)
+        line.set_xy2(armedLowLine, bar_index, armLowPrice)
+else if not na(armedLowLine)
+    line.delete(armedLowLine)
+    armedLowLine := na
+
+if armHigh
+    if na(armedHighLine)
+        armedHighLine := line.new(armHighBar, armHighPrice, bar_index, armHighPrice, color = color.new(color.red, 35), style = line.style_dotted, width = 1)
+    else
+        line.set_xy1(armedHighLine, armHighBar, armHighPrice)
+        line.set_xy2(armedHighLine, bar_index, armHighPrice)
+else if not na(armedHighLine)
+    line.delete(armedHighLine)
+    armedHighLine := na
+
+if showLevels and (longSignal or shortSignal)
+    if not na(activeStopLine)
+        line.set_x2(activeStopLine, bar_index)
+        line.set_x2(activeTakeLine, bar_index)
+    if array.size(stopLines) >= MAX_TRADES
+        line.delete(array.shift(stopLines))
+        line.delete(array.shift(takeLines))
+    if not na(stopTag)
+        label.delete(stopTag)
+        label.delete(takeTag)
+    activeStopLine := line.new(bar_index, activeStop, bar_index, activeStop, color = color.red, width = 2)
+    activeTakeLine := line.new(bar_index, activeLimit, bar_index, activeLimit, color = color.teal, width = 2)
+    array.push(stopLines, activeStopLine)
+    array.push(takeLines, activeTakeLine)
+    stopTag := label.new(bar_index, activeStop, 'SL ' + str.tostring(activeStop, format.mintick), style = label.style_label_left, color = color.new(color.red, 15), textcolor = color.white, size = size.small)
+    takeTag := label.new(bar_index, activeLimit, 'TP ' + str.tostring(activeLimit, format.mintick), style = label.style_label_left, color = color.new(color.teal, 15), textcolor = color.white, size = size.small)
+else if showLevels and not na(activeStopLine) and (inLong or inShort or tradeClosed)
+    line.set_x2(activeStopLine, bar_index)
+    line.set_x2(activeTakeLine, bar_index)
+    line.set_y1(activeStopLine, activeStop)
+    line.set_y2(activeStopLine, activeStop)
+    line.set_y1(activeTakeLine, activeLimit)
+    line.set_y2(activeTakeLine, activeLimit)
+    line.set_color(activeStopLine, beDone ? color.gray : color.red)
+    label.set_x(stopTag, bar_index)
+    label.set_x(takeTag, bar_index)
+    label.set_y(stopTag, activeStop)
+    label.set_y(takeTag, activeLimit)
+    label.set_text(stopTag, (beDone ? 'БУ ' : 'SL ') + str.tostring(activeStop, format.mintick))
+    label.set_text(takeTag, 'TP ' + str.tostring(activeLimit, format.mintick))
+    label.set_color(stopTag, color.new(beDone ? color.gray : color.red, 15))
+    if tradeClosed
+        activeStopLine := na
+        activeTakeLine := na
+
+emaColor = m15Bull ? color.teal : m15Bear ? color.red : color.gray
+plot(vwap, title = 'VWAP Лондон', color = color.new(color.orange, 30), linewidth = 1)
+plot(m15Ema, title = 'EMA M15', color = emaColor, linewidth = 1)
+
+alertcondition(longSignal, title = 'Покупка', message = 'Свип: покупка {{ticker}} {{interval}}')
+alertcondition(shortSignal, title = 'Продажа', message = 'Свип: продажа {{ticker}} {{interval}}')
+alertcondition(longRepeat, title = 'Повтор покупки', message = 'Свип: повтор покупки {{ticker}} {{interval}}')
+alertcondition(shortRepeat, title = 'Повтор продажи', message = 'Свип: повтор продажи {{ticker}} {{interval}}')
+alertcondition(beAlert, title = 'Безубыток', message = 'Свип: стоп в безубытке {{ticker}} {{interval}}')
+
+// Повтор не двигает стоп открытой сделки: только метка на свече.
+MAX_REPEATS = 40
+var repeatLabels = array.new_label()
+if longRepeat or shortRepeat
+    if array.size(repeatLabels) >= MAX_REPEATS
+        label.delete(array.shift(repeatLabels))
+    repeatText = longRepeat ? 'Ещё покупка' : 'Ещё продажа'
+    repeatLabel = label.new(bar_index, longRepeat ? low : high, repeatText, style = longRepeat ? label.style_label_up : label.style_label_down, color = color.new(longRepeat ? color.teal : color.red, 55), textcolor = longRepeat ? color.teal : color.red, size = size.small)
+    array.push(repeatLabels, repeatLabel)
+
+// =====================
+// Почему входа нет
+// =====================
+reason = 'ждёт свип'
+reasonColor = color.silver
+if pauseTrading
+    reason := 'пауза'
+    reasonColor := color.orange
+else if longSignal
+    reason := heldSide < 0 ? 'переворот в покупку' : 'покупка'
+    reasonColor := color.teal
+else if shortSignal
+    reason := heldSide > 0 ? 'переворот в продажу' : 'продажа'
+    reasonColor := color.red
+else if longRepeat
+    reason := 'повтор покупки'
+    reasonColor := color.teal
+else if shortRepeat
+    reason := 'повтор продажи'
+    reasonColor := color.red
+else if not flat and not reverseOnOpposite and not showRepeats
+    reason := 'сделка открыта'
+    reasonColor := color.white
+else if not flat and not ((heldSide > 0 and shortCandidate) or (heldSide < 0 and longCandidate) or (heldSide > 0 and longCandidate) or (heldSide < 0 and shortCandidate))
+    waitRepeat = showRepeats and ((heldSide > 0 and longWaiting) or (heldSide < 0 and shortWaiting))
+    waitReverse = reverseOnOpposite and ((heldSide > 0 and shortWaiting) or (heldSide < 0 and longWaiting))
+    reason := waitRepeat ? 'ждёт повтор' : waitReverse ? 'ждёт переворот' : 'сделка открыта'
+    reasonColor := color.white
+else if useSessionFilter and not inLiq
+    reason := 'вне Лондона'
+    reasonColor := color.gray
+else if useVwap and na(vwap)
+    reason := 'VWAP ещё не начался'
+    reasonColor := color.silver
+else if longCandidate and shortCandidate
+    reason := 'обе стороны на одном баре'
+    reasonColor := color.orange
+else if longCandidate or shortCandidate
+    isLong = longCandidate and not shortCandidate
+    candleOk = isLong ? longCandle : shortCandle
+    biasOk = isLong ? m15Bull : m15Bear
+    vwapOk = isLong ? vwapOkLong : vwapOkShort
+    riskOk = isLong ? riskOkLong : riskOkShort
+    risk = isLong ? longRisk : shortRisk
+    wideBar = not na(atr) and barRange > maxBarAtr * atr
+    if not candleOk
+        reason := wideBar ? 'свеча длинная' : 'слабое закрытие'
+        reasonColor := color.orange
+    else if not biasOk
+        reason := 'M15 против'
+        reasonColor := color.orange
+    else if not vwapOk
+        reason := 'VWAP против'
+        reasonColor := color.orange
+    else if not riskOk
+        reason := 'стоп широкий'
+        reasonColor := color.orange
+    else
+        reason := 'ждёт закрытие бара'
+        reasonColor := color.orange
+else if longWaiting or shortWaiting
+    reason := 'ждёт возврат'
+    reasonColor := color.orange
+else if tooDeepLong or tooDeepShort
+    reason := 'прокол слишком глубокий'
+    reasonColor := color.orange
+else if expiredLong or expiredShort
+    reason := 'окно возврата вышло'
+    reasonColor := color.silver
+else if shallowLong or shallowShort
+    reason := 'прокол слишком мелкий'
+    reasonColor := color.silver
+
+m15Text = m15Bull ? (useM15Slope ? 'рост' : 'цена выше') : m15Bear ? (useM15Slope ? 'падение' : 'цена ниже') : useM15Slope ? 'нет наклона' : 'на EMA'
+m15Color = m15Bull ? color.teal : m15Bear ? color.red : color.silver
+vwapText = not useVwap ? 'выкл' : na(vwap) ? 'нет' : close > vwap ? 'цена выше' : close < vwap ? 'цена ниже' : 'на линии'
+vwapColor = not useVwap or na(vwap) ? color.silver : close > vwap ? color.teal : close < vwap ? color.red : color.silver
+lowText = na(levelLow) ? 'нет' : str.tostring(levelLow, format.mintick)
+highText = na(levelHigh) ? 'нет' : str.tostring(levelHigh, format.mintick)
+
+var table status = table.new(position.top_right, 2, 5, bgcolor = color.new(color.black, 35), border_width = 1, border_color = color.new(color.gray, 60))
+
+if barstate.islast and not showTable
+    table.clear(status, 0, 0, 1, 4)
+    table.set_border_width(status, 0)
+
+if showTable and barstate.islast
+    table.set_border_width(status, 1)
+    table.cell(status, 0, 0, 'M15', text_color = color.silver, text_size = size.small)
+    table.cell(status, 1, 0, m15Text, text_color = m15Color, text_size = size.small)
+    table.cell(status, 0, 1, 'VWAP', text_color = color.silver, text_size = size.small)
+    table.cell(status, 1, 1, vwapText, text_color = vwapColor, text_size = size.small)
+    table.cell(status, 0, 2, 'Свинг-лоу', text_color = color.silver, text_size = size.small)
+    table.cell(status, 1, 2, lowText, text_color = color.white, text_size = size.small)
+    table.cell(status, 0, 3, 'Свинг-хай', text_color = color.silver, text_size = size.small)
+    table.cell(status, 1, 3, highText, text_color = color.white, text_size = size.small)
+    table.cell(status, 0, 4, 'Статус', text_color = color.silver, text_size = size.small)
+    table.cell(status, 1, 4, reason, text_color = reasonColor, text_size = size.small)

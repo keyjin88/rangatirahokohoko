@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Имя .algo = имя папки-родителя проекта (bundler cTrader.Automate берёт его из
+       MSBuildProjectDirectory), поэтому проект вложен в одноимённую папку RobotTemplate/.
+       Класс Robot'а называется так же (RobotTemplate.cs). -->
+  <ItemGroup>
+    <PackageReference Include="cTrader.Automate" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\Rangatira.Shared\Rangatira.Shared.csproj" />
+  </ItemGroup>
+
+</Project>

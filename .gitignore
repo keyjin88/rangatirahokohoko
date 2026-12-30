@@ -1,0 +1,30 @@
+# .NET
+bin/
+obj/
+artifacts/
+*.user
+*.suo
+
+# Артефакты сборки cTrader (результат dotnet build)
+*.algo
+
+# IDE
+.idea/
+.vs/
+.vscode/
+*.swp
+.zcode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Секреты (никогда не коммитить)
+.env
+.env.*
+*.pfx
